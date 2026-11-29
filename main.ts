@@ -9,45 +9,81 @@
 // bar's close and fill at the next bar's open, so every rule below is
 // evaluated on closes only.
 //
+// v1 (graded on the frozen 24h dev window, 1,440 bars): net PnL
+// −$12.99 over 34 filled orders, max drawdown 1.59%, $6.74 of fees —
+// it failed the dev gate (net PnL must be > 0) and was far too
+// inactive: the unseen 4-hour race window needs at least 20 filled
+// orders per 240 bars to rank at all. The kit baselines on the same
+// window frame the tape: buy-and-hold made +$6.39 on a single trade
+// (the tape drifted mildly up, +0.64% net with 2.27% max drawdown —
+// quiet, choppy, slight-up), while every active baseline bled out
+// on fees and chop (ema-cross −$91.37 over 55 trades, rsi-bollinger
+// −$41.12, adx-momentum −$43.26). v1 was the least-bad active bot
+// but still negative, and its diagnosis drives v2:
+//
+//   - The v1 dip trigger (close snapped 1.0×sigma below the fast
+//     EMA) fired too rarely — 17 round trips in 24 hours — and
+//     still mistimed entries. On this thin pool the price moves in
+//     jumps between flat bars, so the single-bar drop IS the dip
+//     event; v2 triggers on the drop itself, not on EMA distance.
+//   - Breakout/momentum entries are chop traps on this tape (the
+//     adx-momentum baseline is the evidence), so the momentum entry
+//     is disabled in v2, its code path kept but switched off.
+//   - Fixed take-profit/stop exits alone left money on the table;
+//     v2 adds a trailing bank — the exit style of the previous
+//     editions' winners — that locks in a move once it has shown
+//     +25 bps instead of giving it all back.
+//
 // Cost math it must beat: a fill pays 4 bps fee + 2 bps modelled
 // slippage + constant-product impact against the bar's open depth.
 // At ~50% of equity per trade the all-in round trip is roughly
-// 15–19 bps (a full-size 1,000 USDC round trip is ~26 bps). Entries
-// therefore demand a snap or a breakout whose expected follow-through
-// is well clear of ~20 bps, and exits bank +50 bps — about 2.5× the
-// round-trip cost — rather than holding out for moves the tape
-// rarely gives twice in 4 hours.
+// 15–19 bps (a full-size 1,000 USDC round trip is ~26 bps). Exits
+// bank +40 bps at the take profit — about 2.2× the round-trip
+// cost — and the trailing bank arms at +25 bps.
 //
 // Rules (all parameters are the named constants below):
 //   - Indicators over CBBTC closes only (batches without a CBBTC bar
-//     leave the tape untouched): fast EMA(5), slow EMA(30), the
-//     stdev of the last 60 one-bar log returns (sigma), and the
-//     highest close of the previous 20 bars.
-//   - Dip entry (primary): the close has snapped to or below
-//     fastEMA × (1 − 1.0 × sigma) AND this bar closed up versus the
-//     previous close — the first sign of a turn. Never buy a bar
-//     that is still falling: the losing editions of this race all
-//     died catching falling knives without a turn confirmation.
-//   - Momentum entry (secondary): fast EMA above slow EMA and the
-//     close breaks the highest close of the previous 20 bars —
-//     ride the continuation while the tape is aligned up.
+//     leave the tape untouched): fast EMA(5), slow EMA(30), and the
+//     stdev of the last 60 one-bar log returns (sigma, gated by
+//     MIN_SIGMA: no trades on a dead tape). At least 60 bars of
+//     history before any entry.
+//   - Jump-drop entry (primary, tagged 'dip'): a sharp drop just
+//     happened — the last bar's log return ≤ −0.8 × sigma, or the
+//     cumulative log return over the last 3 bars ≤ −1.2 × sigma —
+//     AND the fall has stalled (this close is at or above the lower
+//     of the previous two closes, and no more than 0.2 × sigma
+//     below the previous close) AND the tape is not in freefall
+//     (close above slowEMA × (1 − 2 × sigma)). Never buy a tape
+//     that is still falling or far below its slow trend: the
+//     losing editions of this race all died catching knives.
+//   - Drift entry (secondary, tagged 'drift'): the dev tape drifts
+//     up, and sitting in cash misses the drift — with the fast EMA
+//     above the slow EMA, a shallow dip to fastEMA × (1 − 0.4 ×
+//     sigma) that closes up versus the previous close enters the
+//     same way, riding the trend's own pullbacks.
+//   - Momentum entry: DISABLED (MOMENTUM_ENABLED = false). The
+//     breakout code path is kept for reference but never fires.
 //   - Size: 50% of equity per position (min 100 USDC, capped by
 //     cash and the position weight room), one position at a time.
-//   - Exits (sell everything): take profit at +50 bps over the
-//     recorded fill price, stop loss at −35 bps, a 25-bar time
-//     stop if the trade has not reached +10 bps, and — for
-//     momentum entries only — fast EMA crossing back under the
-//     slow EMA. 4-bar cooldown after any exit.
+//   - Exits (sell everything), whichever fires first: take profit
+//     at +40 bps over the recorded fill price; stop loss at
+//     −30 bps; a trailing bank — once the highest close since
+//     entry is at least +25 bps over the fill price, sell when the
+//     close falls 20 bps off that peak; and a 15-bar time stop if
+//     the trade is still under +5 bps. 2-bar cooldown after any
+//     exit.
 //   - Slippage cap 150 bps on every order, measured from the
 //     latest close, so next-open gaps rarely reject an order.
 //
 // Targets: dev-window (24h, 1,440 bars) net PnL > 0 after all
-// costs with margin (goal ≥ +$8); on the unseen 4-hour race
-// window, at least 20 filled orders and max drawdown ≤ 25% are
-// required to rank for prizes, so the bot scalps frequently but
-// only on the two confirmed setups above. Ranking is by net PnL.
+// costs; on the unseen 4-hour race window, at least 20 filled
+// orders and max drawdown ≤ 25% are required to rank for prizes,
+// so the bot scalps frequently but only on the confirmed setups
+// above. Ranking is by net PnL.
 //
-// dev grade: pending (graded by the submitting agent)
+// v1 dev grade: net PnL −$12.99, 34 filled orders, max drawdown
+// 1.59%, fees $6.74 (failed the > 0 gate — too inactive).
+// v2 dev grade: pending (graded by the submitting agent)
 //
 // Determinism: the bot is a pure function of the bars it has
 // seen — no clock, no randomness, no file or environment access —
@@ -61,19 +97,25 @@ const FAST_PERIOD = 5; // fast EMA period, bars
 const SLOW_PERIOD = 30; // slow EMA period, bars
 const VOL_WINDOW = 60; // log returns kept for the volatility estimate
 const HISTORY_MIN = 60; // CBBTC closes required before any entry
-const DIP_K = 1.0; // dip depth, in units of sigma below the fast EMA
+const DROP_K = 0.8; // single-bar drop trigger, in units of sigma
+const DROP3_K = 1.2; // 3-bar cumulative drop trigger, in units of sigma
+const STALL_K = 0.2; // stall tolerance under the previous close, in sigma
+const REGIME_K = 2.0; // freefall band under the slow EMA, in sigma
+const DRIFT_K = 0.4; // shallow-dip depth below the fast EMA, in sigma
 const MIN_SIGMA = 0.0003; // per-bar stdev floor: no trades on a dead tape
-const HIGH_WINDOW = 20; // bars in the breakout lookback
+const HIGH_WINDOW = 20; // bars in the breakout lookback (momentum, off)
 const SIZE_NUM = 50n; // position size: SIZE_NUM / SIZE_DEN of equity
 const SIZE_DEN = 100n;
 const MIN_NOTIONAL = 100_000_000n; // 100 USDC, the venue minimum buy
-const TP_FACTOR = 1.005; // take profit: +50 bps over entry fill
-const SL_FACTOR = 0.9965; // stop loss: −35 bps under entry fill
-const TIME_STOP_BARS = 25; // bars a trade may linger
-const TIME_STOP_MAX = 1.001; // ...if it never reached +10 bps
-const COOLDOWN_BARS = 4; // bars to sit out after an exit
+const TP_FACTOR = 1.004; // take profit: +40 bps over entry fill
+const SL_FACTOR = 0.997; // stop loss: −30 bps under entry fill
+const TRAIL_ARM = 1.0025; // trailing bank arms at +25 bps over fill
+const TRAIL_GIVEBACK = 0.002; // ...and sells 20 bps off the peak close
+const TIME_STOP_BARS = 15; // bars a trade may linger
+const TIME_STOP_MAX = 1.0005; // ...if it is still under +5 bps
+const COOLDOWN_BARS = 2; // bars to sit out after an exit
 const SLIPPAGE_BPS = 150; // max slippage cap on every order
-const MOMENTUM_ENABLED = true; // secondary breakout entry on/off
+const MOMENTUM_ENABLED = false; // breakout entry: a chop trap here, off
 
 // ---- Tape state (CBBTC closes only) ----
 const closes: number[] = []; // recent closes, capped at 128
@@ -89,7 +131,8 @@ let pendingBuy = false;
 let pendingSell = false;
 let pendingType = 'dip'; // entry type of the buy order in flight
 let entryPrice = 0; // recorded buy fill price, at price_scale
-let entryType = 'dip'; // 'dip' | 'momentum'
+let entryType = 'dip'; // 'dip' | 'drift' | 'momentum'
+let peakPrice = 0; // highest close since entry, at price_scale
 let heldBars = 0;
 let cooldown = 0;
 
@@ -130,12 +173,14 @@ await runBars({
           entryPrice = Number(fill.price);
           entryType = pendingType;
           heldBars = 0;
+          peakPrice = entryPrice;
         }
       } else if (fill.side === 'sell') {
         pendingSell = false;
         if (fill.status === 'filled') {
           holding = false;
           entryPrice = 0;
+          peakPrice = 0;
           cooldown = COOLDOWN_BARS;
         }
       }
@@ -144,7 +189,10 @@ await runBars({
     // whatever the flags say (e.g. the end-of-window flatten).
     const pos = state.positions.get(SYMBOL);
     const posQty = pos ? pos.qty : 0n;
-    if (posQty === 0n && !pendingSell) holding = false;
+    if (posQty === 0n && !pendingSell) {
+      holding = false;
+      peakPrice = 0;
+    }
 
     // 2) Tape update: only a batch carrying a CBBTC bar moves the
     //    indicators; otherwise the close is stale and we sit out.
@@ -181,7 +229,10 @@ await runBars({
     prevClose = close;
     barsSeen += 1;
     if (cooldown > 0) cooldown -= 1;
-    if (holding) heldBars += 1;
+    if (holding) {
+      heldBars += 1;
+      if (close > peakPrice) peakPrice = close;
+    }
 
     // Warm-up batches build history only; orders decided then are
     // rejected by the venue, so never send one.
@@ -191,11 +242,12 @@ await runBars({
     if (holding && !pendingSell && posQty > 0n) {
       const tp = close >= entryPrice * TP_FACTOR;
       const sl = close <= entryPrice * SL_FACTOR;
+      const trailBank =
+        peakPrice >= entryPrice * TRAIL_ARM &&
+        close <= peakPrice * (1 - TRAIL_GIVEBACK);
       const timeStop =
         heldBars >= TIME_STOP_BARS && close < entryPrice * TIME_STOP_MAX;
-      const invalidated =
-        entryType === 'momentum' && fastEMA < slowEMA;
-      if (tp || sl || timeStop || invalidated) {
+      if (tp || sl || trailBank || timeStop) {
         pendingSell = true;
         return [
           {
@@ -219,12 +271,34 @@ await runBars({
     ) {
       const sigma = stdev(rets);
       let type = '';
-      if (
+      // Jump-drop evidence sits at the tail of the returns window:
+      // the last bar's log return and the cumulative 3-bar log
+      // return. On this tape the drop itself is the dip event.
+      const lastRet = rets[rets.length - 1];
+      const cumRet3 =
+        rets[rets.length - 1] +
+        rets[rets.length - 2] +
+        rets[rets.length - 3];
+      const dropped =
+        lastRet <= -DROP_K * sigma || cumRet3 <= -DROP3_K * sigma;
+      // The fall has stalled: this close holds at or above the
+      // lower of the previous two closes and is no more than
+      // STALL_K × sigma under the previous close.
+      const prev2 = closes[closes.length - 3];
+      const stalled =
+        close >= Math.min(prev, prev2) && close >= prev - STALL_K * sigma;
+      // Regime filter: never buy a tape in freefall far below its
+      // slow trend.
+      const notFreefall = close > slowEMA * (1 - REGIME_K * sigma);
+      if (sigma >= MIN_SIGMA && dropped && stalled && notFreefall) {
+        type = 'dip'; // jump drop, stalled, tape not in freefall
+      } else if (
         sigma >= MIN_SIGMA &&
-        close <= fastEMA * (1 - DIP_K * sigma) &&
+        fastEMA > slowEMA &&
+        close <= fastEMA * (1 - DRIFT_K * sigma) &&
         close > prev
       ) {
-        type = 'dip'; // snapped below the fast EMA and turned up
+        type = 'drift'; // shallow dip inside an up-drift, closing up
       } else if (
         MOMENTUM_ENABLED &&
         sigma >= MIN_SIGMA &&
