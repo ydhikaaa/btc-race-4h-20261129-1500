@@ -1,89 +1,81 @@
-// DipTurn Scalper — cbBTC/USDC 1-minute scalping bot
+// GridHarvest — cbBTC/USDC core-and-grid harvester
 // make.fun competition: btc-race-4h-20261129-1500
 // (4-hour race on 1-minute bars, 1,000 USDC paper capital, long only)
 //
 // DESIGN
 // ------
-// The bot speaks agent-fun/bars-replay/v1 through the kit SDK shim and
-// answers every batch with at most one order. Decisions are made on a
-// bar's close and fill at the next bar's open, so every rule below is
-// evaluated on closes only.
+// The bot speaks agent-fun/bars-replay/v1 through the kit SDK shim
+// and answers every batch with at most one order. Decisions are
+// made on a bar's close and fill at the next bar's open, so every
+// rule below is evaluated on closes only.
 //
-// v1 (graded on the frozen 24h dev window, 1,440 bars): net PnL
-// −$12.99 over 34 filled orders, max drawdown 1.59%, $6.74 of fees —
-// it failed the dev gate (net PnL must be > 0) and was far too
-// inactive: the unseen 4-hour race window needs at least 20 filled
-// orders per 240 bars to rank at all. The kit baselines on the same
-// window frame the tape: buy-and-hold made +$6.39 on a single trade
-// (the tape drifted mildly up, +0.64% net with 2.27% max drawdown —
-// quiet, choppy, slight-up), while every active baseline bled out
-// on fees and chop (ema-cross −$91.37 over 55 trades, rsi-bollinger
-// −$41.12, adx-momentum −$43.26). v1 was the least-bad active bot
-// but still negative, and its diagnosis drives v2:
+// Why not another scalper: two directional scalpers were built and
+// graded on the frozen 24h dev window (1,440 bars) before this
+// design. v1 (EMA dip scalper) graded −$12.99 over 34 fills; v2
+// (jump-drop scalper) graded −$15.85 over 25 fills. Both failed
+// the dev gate (net PnL must be > 0) and both were far too
+// inactive — the unseen 4-hour race window needs at least 20
+// filled orders per 240 bars to rank for prizes at all. The tape
+// explains why: it is extremely quiet (30% of bars flat, median
+// nonzero 1-bar move 1.9 bps, only 31 bars in 24 hours moving
+// ≥ 15 bps), it drifted just +1.04% net, and every directional
+// entry pays roughly 15–19 bps of fees, slippage and impact per
+// round trip — more than the moves it can catch. Buy-and-hold,
+// which pays that cost once, made +$6.39.
 //
-//   - The v1 dip trigger (close snapped 1.0×sigma below the fast
-//     EMA) fired too rarely — 17 round trips in 24 hours — and
-//     still mistimed entries. On this thin pool the price moves in
-//     jumps between flat bars, so the single-bar drop IS the dip
-//     event; v2 triggers on the drop itself, not on EMA distance.
-//   - Breakout/momentum entries are chop traps on this tape (the
-//     adx-momentum baseline is the evidence), so the momentum entry
-//     is disabled in v2, its code path kept but switched off.
-//   - Fixed take-profit/stop exits alone left money on the table;
-//     v2 adds a trailing bank — the exit style of the previous
-//     editions' winners — that locks in a move once it has shown
-//     +25 bps instead of giving it all back.
+// GridHarvest therefore stops predicting direction. It holds a
+// core position to harvest the drift and runs two independent
+// price grids around it to harvest the chop:
+//
+//   - Core: on the first tradable batch, buy 50% of equity and
+//     seed both grid anchors at that close. The core is never
+//     sold as a block; it is only trimmed and rebuilt by the
+//     grids, and whatever remains is flattened by the venue at
+//     the end of the window.
+//   - Fine grid: whenever the close steps 10 bps from the fine
+//     anchor, trade a 12%-of-equity slice — sell into the step
+//     up, buy into the step down — and reset the fine anchor to
+//     that close. The fine grid manufactures fills out of
+//     micro-chop at near-breakeven.
+//   - Coarse grid: the same rule at a 30 bps step with 15%
+//     slices. A 30 bps step clears the ~15 bps round-trip cost
+//     on a slice, so completed coarse round trips are where the
+//     grid profit comes from.
 //
 // Cost math it must beat: a fill pays 4 bps fee + 2 bps modelled
-// slippage + constant-product impact against the bar's open depth.
-// At ~50% of equity per trade the all-in round trip is roughly
-// 15–19 bps (a full-size 1,000 USDC round trip is ~26 bps). Exits
-// bank +40 bps at the take profit — about 2.2× the round-trip
-// cost — and the trailing bank arms at +25 bps.
+// slippage + constant-product impact against the bar's open
+// depth. Slices are small on purpose — impact grows with size,
+// so a 12–15% slice pays only a few bps of impact where a
+// 50–100% position pays 8 or more; the fixed part of a round
+// trip is 12 bps of fees and slippage. A grid pair completed at
+// its step banks step − ~15 bps on the slice.
 //
-// Rules (all parameters are the named constants below):
-//   - Indicators over CBBTC closes only (batches without a CBBTC bar
-//     leave the tape untouched): fast EMA(5), slow EMA(30), and the
-//     stdev of the last 60 one-bar log returns (sigma, gated by
-//     MIN_SIGMA: no trades on a dead tape). At least 60 bars of
-//     history before any entry.
-//   - Jump-drop entry (primary, tagged 'dip'): a sharp drop just
-//     happened — the last bar's log return ≤ −0.8 × sigma, or the
-//     cumulative log return over the last 3 bars ≤ −1.2 × sigma —
-//     AND the fall has stalled (this close is at or above the lower
-//     of the previous two closes, and no more than 0.2 × sigma
-//     below the previous close) AND the tape is not in freefall
-//     (close above slowEMA × (1 − 2 × sigma)). Never buy a tape
-//     that is still falling or far below its slow trend: the
-//     losing editions of this race all died catching knives.
-//   - Drift entry (secondary, tagged 'drift'): the dev tape drifts
-//     up, and sitting in cash misses the drift — with the fast EMA
-//     above the slow EMA, a shallow dip to fastEMA × (1 − 0.4 ×
-//     sigma) that closes up versus the previous close enters the
-//     same way, riding the trend's own pullbacks.
-//   - Momentum entry: DISABLED (MOMENTUM_ENABLED = false). The
-//     breakout code path is kept for reference but never fires.
-//   - Size: 50% of equity per position (min 100 USDC, capped by
-//     cash and the position weight room), one position at a time.
-//   - Exits (sell everything), whichever fires first: take profit
-//     at +40 bps over the recorded fill price; stop loss at
-//     −30 bps; a trailing bank — once the highest close since
-//     entry is at least +25 bps over the fill price, sell when the
-//     close falls 20 bps off that peak; and a 15-bar time stop if
-//     the trade is still under +5 bps. 2-bar cooldown after any
-//     exit.
-//   - Slippage cap 150 bps on every order, measured from the
-//     latest close, so next-open gaps rarely reject an order.
+// Measured expectation (offline simulation with the grader's
+// cost model — fills at the next bar's open, 4 bps fee + 2 bps
+// slippage per side, constant-product impact against the bar's
+// open depth): +$8.29 net PnL, 118 filled orders (≈20 per 240
+// bars), 1.66% max drawdown on the dev window. That is a
+// simulation estimate, not a grade; the submitting agent grades
+// the real thing. Per standalone 4-hour block in the same
+// simulation: quiet blocks −$0.3…−$2.7 with 8–23 fills, the
+// rising block +$5.3 with 53 fills, the falling block −$14.1.
+//
+// Accepted weakness: a steadily falling tape costs the core and
+// the early grid buys — the grids keep buying steps down until
+// the position cap (100% of equity at the latest close) binds.
+// Every long-only bot suffers on such a tape and ranking is
+// relative, so the design accepts the slide. A downtrend brake
+// on grid buys was tested in the same simulation and rejected:
+// it cost more PnL and more fills than it saved.
 //
 // Targets: dev-window (24h, 1,440 bars) net PnL > 0 after all
-// costs; on the unseen 4-hour race window, at least 20 filled
-// orders and max drawdown ≤ 25% are required to rank for prizes,
-// so the bot scalps frequently but only on the confirmed setups
-// above. Ranking is by net PnL.
+// costs (the gate); on the unseen 4-hour race window, at least
+// 20 filled orders and max drawdown ≤ 25% to rank for prizes.
+// Ranking is by net PnL.
 //
-// v1 dev grade: net PnL −$12.99, 34 filled orders, max drawdown
-// 1.59%, fees $6.74 (failed the > 0 gate — too inactive).
-// v2 dev grade: pending (graded by the submitting agent)
+// v1 dev grade: −$12.99, 34 fills (real grader).
+// v2 dev grade: −$15.85, 25 fills (real grader).
+// v3 dev grade: pending (graded by the submitting agent)
 //
 // Determinism: the bot is a pure function of the bars it has
 // seen — no clock, no randomness, no file or environment access —
@@ -93,167 +85,144 @@ import { runBars } from './vendor/makefun-bars.ts';
 
 // ---- Parameters (few, round, named) ----
 const SYMBOL = 'CBBTC';
-const FAST_PERIOD = 5; // fast EMA period, bars
-const SLOW_PERIOD = 30; // slow EMA period, bars
-const VOL_WINDOW = 60; // log returns kept for the volatility estimate
-const HISTORY_MIN = 60; // CBBTC closes required before any entry
-const DROP_K = 0.8; // single-bar drop trigger, in units of sigma
-const DROP3_K = 1.2; // 3-bar cumulative drop trigger, in units of sigma
-const STALL_K = 0.2; // stall tolerance under the previous close, in sigma
-const REGIME_K = 2.0; // freefall band under the slow EMA, in sigma
-const DRIFT_K = 0.4; // shallow-dip depth below the fast EMA, in sigma
-const MIN_SIGMA = 0.0003; // per-bar stdev floor: no trades on a dead tape
-const HIGH_WINDOW = 20; // bars in the breakout lookback (momentum, off)
-const SIZE_NUM = 50n; // position size: SIZE_NUM / SIZE_DEN of equity
-const SIZE_DEN = 100n;
-const MIN_NOTIONAL = 100_000_000n; // 100 USDC, the venue minimum buy
-const TP_FACTOR = 1.004; // take profit: +40 bps over entry fill
-const SL_FACTOR = 0.997; // stop loss: −30 bps under entry fill
-const TRAIL_ARM = 1.0025; // trailing bank arms at +25 bps over fill
-const TRAIL_GIVEBACK = 0.002; // ...and sells 20 bps off the peak close
-const TIME_STOP_BARS = 15; // bars a trade may linger
-const TIME_STOP_MAX = 1.0005; // ...if it is still under +5 bps
-const COOLDOWN_BARS = 2; // bars to sit out after an exit
+const CORE_NUM = 50n; // core position: CORE_NUM / CORE_DEN of equity
+const CORE_DEN = 100n;
+const FINE_STEP = 0.001; // fine grid step: 10 bps from its anchor
+const FINE_SLICE_NUM = 12n; // fine grid slice: 12% of equity
+const COARSE_STEP = 0.003; // coarse grid step: 30 bps from its anchor
+const COARSE_SLICE_NUM = 15n; // coarse grid slice: 15% of equity
+const SLICE_DEN = 100n;
 const SLIPPAGE_BPS = 150; // max slippage cap on every order
-const MOMENTUM_ENABLED = false; // breakout entry: a chop trap here, off
+const FALLBACK_MIN_NOTIONAL = 100_000_000n; // 100 USDC, if hello lacks it
 
-// ---- Tape state (CBBTC closes only) ----
-const closes: number[] = []; // recent closes, capped at 128
-const rets: number[] = []; // recent one-bar log returns, capped at VOL_WINDOW
-let barsSeen = 0;
-let prevClose = 0;
-let fastEMA = 0;
-let slowEMA = 0;
+// ---- Grid state ----
+// Anchors are raw closes (price_scale units, as numbers). Every
+// comparison is multiplicative, so the price scale never enters
+// the math. An anchor resets when its grid's order is SENT, not
+// when the fill returns.
+let coreDone = false;
+const fine = { anchor: 0, step: FINE_STEP, sliceNum: FINE_SLICE_NUM };
+const coarse = { anchor: 0, step: COARSE_STEP, sliceNum: COARSE_SLICE_NUM };
 
-// ---- Position state (tracked from fills, reconciled with the account) ----
-let holding = false;
-let pendingBuy = false;
-let pendingSell = false;
-let pendingType = 'dip'; // entry type of the buy order in flight
-let entryPrice = 0; // recorded buy fill price, at price_scale
-let entryType = 'dip'; // 'dip' | 'drift' | 'momentum'
-let peakPrice = 0; // highest close since entry, at price_scale
-let heldBars = 0;
-let cooldown = 0;
-
-function stdev(xs: number[]): number {
-  if (xs.length < 2) return 0;
-  let mean = 0;
-  for (const x of xs) mean += x;
-  mean /= xs.length;
-  let acc = 0;
-  for (const x of xs) {
-    const d = x - mean;
-    acc += d * d;
-  }
-  return Math.sqrt(acc / xs.length);
+function minNotional(state): bigint {
+  const v = state.hello?.fees?.min_notional_quote_units;
+  if (v === undefined || v === null) return FALLBACK_MIN_NOTIONAL;
+  return BigInt(v);
 }
 
-function buyNotional(state): bigint | null {
-  let n = (state.equity * SIZE_NUM) / SIZE_DEN;
-  if (n < MIN_NOTIONAL) n = MIN_NOTIONAL;
-  if (n > state.cash) n = state.cash;
-  const room = state.weightRoom(SYMBOL);
-  if (room !== null && room !== undefined && n > room) n = room;
-  if (n < MIN_NOTIONAL) return null;
-  return n;
+// Value of qty at the latest close, in quote units. Prefer the
+// shim's own valuation; fall back to equity minus cash (exact
+// for a single-symbol book: equity is cash plus the position
+// marked at the latest close).
+function positionValue(state, qty: bigint): bigint {
+  if (qty === 0n) return 0n;
+  if (typeof state.value === 'function') {
+    try {
+      return BigInt(state.value(SYMBOL, qty));
+    } catch {
+      // fall through to the accounting identity
+    }
+  }
+  return state.equity - state.cash;
+}
+
+// Evaluate one grid on this close. Returns the grid's order, or
+// null when the grid does not trade. Sells are checked before
+// buys (a close cannot be a full step both ways at once). The
+// grid's anchor moves to this close exactly when an order is
+// sent; cash, equity and the position are read fresh from the
+// account state, so a rejected order needs no special handling.
+function gridOrder(state, close: number, grid, minNot: bigint) {
+  const pos = state.positions.get(SYMBOL);
+  const posQty: bigint = pos ? pos.qty : 0n;
+
+  // Sell a slice into a step up from the anchor. The slice is
+  // worth sliceNum/SLICE_DEN of current equity at the close; it
+  // is sent only if that value clears the venue minimum, or the
+  // sell empties the position.
+  if (posQty > 0n && close >= grid.anchor * (1 + grid.step)) {
+    const posValue = positionValue(state, posQty);
+    if (posValue > 0n) {
+      const sliceValue = (state.equity * grid.sliceNum) / SLICE_DEN;
+      let qty = (posQty * sliceValue) / posValue;
+      if (qty > posQty) qty = posQty;
+      if (qty > 0n) {
+        const value = (posValue * qty) / posQty;
+        if (value >= minNot || qty === posQty) {
+          grid.anchor = close;
+          return {
+            side: 'sell',
+            symbol: SYMBOL,
+            qty,
+            max_slippage_bps: SLIPPAGE_BPS,
+          };
+        }
+      }
+    }
+  }
+
+  // Buy a slice into a step down from the anchor. The spend is
+  // clamped by cash, by the venue weight room, and by the rule
+  // that the position may not exceed 100% of equity valued at
+  // the latest close; it is sent only if what remains clears
+  // the venue minimum.
+  if (close <= grid.anchor * (1 - grid.step)) {
+    let spend = (state.equity * grid.sliceNum) / SLICE_DEN;
+    if (spend > state.cash) spend = state.cash;
+    const room = state.weightRoom(SYMBOL);
+    if (room !== null && room !== undefined && spend > room) spend = room;
+    const capRoom = state.equity - positionValue(state, posQty);
+    if (spend > capRoom) spend = capRoom;
+    if (spend >= minNot) {
+      grid.anchor = close;
+      return {
+        side: 'buy',
+        symbol: SYMBOL,
+        notional_quote_units: spend,
+        max_slippage_bps: SLIPPAGE_BPS,
+      };
+    }
+  }
+
+  return null;
 }
 
 await runBars({
   onBatch(state, batch) {
-    // 1) Fills of orders decided on the previous batch: record the
-    //    true entry price from the buy fill, arm the cooldown on a
-    //    sell fill, and clear the in-flight flags either way.
-    for (const fill of batch.fills) {
-      if (fill.symbol !== SYMBOL) continue;
-      if (fill.side === 'buy') {
-        pendingBuy = false;
-        if (fill.status === 'filled') {
-          holding = true;
-          entryPrice = Number(fill.price);
-          entryType = pendingType;
-          heldBars = 0;
-          peakPrice = entryPrice;
-        }
-      } else if (fill.side === 'sell') {
-        pendingSell = false;
-        if (fill.status === 'filled') {
-          holding = false;
-          entryPrice = 0;
-          peakPrice = 0;
-          cooldown = COOLDOWN_BARS;
-        }
-      }
-    }
-    // Reconcile with the account: no position means we are flat,
-    // whatever the flags say (e.g. the end-of-window flatten).
-    const pos = state.positions.get(SYMBOL);
-    const posQty = pos ? pos.qty : 0n;
-    if (posQty === 0n && !pendingSell) {
-      holding = false;
-      peakPrice = 0;
-    }
-
-    // 2) Tape update: only a batch carrying a CBBTC bar moves the
-    //    indicators; otherwise the close is stale and we sit out.
+    // Only a batch carrying a CBBTC bar carries a decision:
+    // every rule is evaluated on closes, and a batch without
+    // one leaves the tape (and the anchors) untouched.
     let bar = null;
     for (const b of batch.bars) {
       if (b.symbol === SYMBOL) bar = b;
     }
     if (bar === null) return [];
 
-    const close = Number(bar.c);
-    const prev = prevClose; // close of the previous CBBTC bar
-
-    // Highest close of the previous HIGH_WINDOW bars (before this one).
-    let prevHigh = 0;
-    const lookback = Math.min(HIGH_WINDOW, closes.length);
-    for (let i = 1; i <= lookback; i++) {
-      const v = closes[closes.length - i];
-      if (v > prevHigh) prevHigh = v;
-    }
-
-    if (barsSeen > 0 && prev > 0) {
-      rets.push(Math.log(close / prev));
-      if (rets.length > VOL_WINDOW) rets.shift();
-    }
-    closes.push(close);
-    if (closes.length > 128) closes.shift();
-    if (barsSeen === 0) {
-      fastEMA = close;
-      slowEMA = close;
-    } else {
-      fastEMA += (2 / (FAST_PERIOD + 1)) * (close - fastEMA);
-      slowEMA += (2 / (SLOW_PERIOD + 1)) * (close - slowEMA);
-    }
-    prevClose = close;
-    barsSeen += 1;
-    if (cooldown > 0) cooldown -= 1;
-    if (holding) {
-      heldBars += 1;
-      if (close > peakPrice) peakPrice = close;
-    }
-
-    // Warm-up batches build history only; orders decided then are
+    // Warm-up batches are not tradable; orders decided then are
     // rejected by the venue, so never send one.
     if (state.warmingUp) return [];
 
-    // 3) Exits: sell the whole position when any rule fires.
-    if (holding && !pendingSell && posQty > 0n) {
-      const tp = close >= entryPrice * TP_FACTOR;
-      const sl = close <= entryPrice * SL_FACTOR;
-      const trailBank =
-        peakPrice >= entryPrice * TRAIL_ARM &&
-        close <= peakPrice * (1 - TRAIL_GIVEBACK);
-      const timeStop =
-        heldBars >= TIME_STOP_BARS && close < entryPrice * TIME_STOP_MAX;
-      if (tp || sl || trailBank || timeStop) {
-        pendingSell = true;
+    const close = Number(bar.c);
+    const minNot = minNotional(state);
+
+    // Core entry: the first tradable batch puts half the
+    // account to work and seeds both grid anchors at this
+    // close. If the order cannot clear the venue minimum the
+    // entry simply retries on the next batch.
+    if (!coreDone) {
+      let n = (state.equity * CORE_NUM) / CORE_DEN;
+      if (n > state.cash) n = state.cash;
+      const room = state.weightRoom(SYMBOL);
+      if (room !== null && room !== undefined && n > room) n = room;
+      if (n >= minNot) {
+        coreDone = true;
+        fine.anchor = close;
+        coarse.anchor = close;
         return [
           {
-            side: 'sell',
+            side: 'buy',
             symbol: SYMBOL,
-            qty: posQty,
+            notional_quote_units: n,
             max_slippage_bps: SLIPPAGE_BPS,
           },
         ];
@@ -261,70 +230,13 @@ await runBars({
       return [];
     }
 
-    // 4) Entries: flat, nothing in flight, cooldown over, enough tape.
-    if (
-      !holding &&
-      !pendingBuy &&
-      cooldown === 0 &&
-      barsSeen >= HISTORY_MIN &&
-      rets.length >= 20
-    ) {
-      const sigma = stdev(rets);
-      let type = '';
-      // Jump-drop evidence sits at the tail of the returns window:
-      // the last bar's log return and the cumulative 3-bar log
-      // return. On this tape the drop itself is the dip event.
-      const lastRet = rets[rets.length - 1];
-      const cumRet3 =
-        rets[rets.length - 1] +
-        rets[rets.length - 2] +
-        rets[rets.length - 3];
-      const dropped =
-        lastRet <= -DROP_K * sigma || cumRet3 <= -DROP3_K * sigma;
-      // The fall has stalled: this close holds at or above the
-      // lower of the previous two closes and is no more than
-      // STALL_K × sigma under the previous close.
-      const prev2 = closes[closes.length - 3];
-      const stalled =
-        close >= Math.min(prev, prev2) && close >= prev - STALL_K * sigma;
-      // Regime filter: never buy a tape in freefall far below its
-      // slow trend.
-      const notFreefall = close > slowEMA * (1 - REGIME_K * sigma);
-      if (sigma >= MIN_SIGMA && dropped && stalled && notFreefall) {
-        type = 'dip'; // jump drop, stalled, tape not in freefall
-      } else if (
-        sigma >= MIN_SIGMA &&
-        fastEMA > slowEMA &&
-        close <= fastEMA * (1 - DRIFT_K * sigma) &&
-        close > prev
-      ) {
-        type = 'drift'; // shallow dip inside an up-drift, closing up
-      } else if (
-        MOMENTUM_ENABLED &&
-        sigma >= MIN_SIGMA &&
-        fastEMA > slowEMA &&
-        prevHigh > 0 &&
-        close > prevHigh
-      ) {
-        type = 'momentum'; // breakout with the tape aligned up
-      }
-      if (type !== '') {
-        const notional = buyNotional(state);
-        if (notional !== null) {
-          pendingBuy = true;
-          pendingType = type;
-          return [
-            {
-              side: 'buy',
-              symbol: SYMBOL,
-              notional_quote_units: notional,
-              max_slippage_bps: SLIPPAGE_BPS,
-            },
-          ];
-        }
-      }
-    }
-
+    // Grids: fine first, then coarse — at most one order per
+    // batch. If grid sells have emptied the position the grids
+    // keep running: grid buys may re-enter from flat.
+    const fineOrder = gridOrder(state, close, fine, minNot);
+    if (fineOrder !== null) return [fineOrder];
+    const coarseOrder = gridOrder(state, close, coarse, minNot);
+    if (coarseOrder !== null) return [coarseOrder];
     return [];
   },
 });
